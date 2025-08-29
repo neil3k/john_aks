@@ -1,0 +1,188 @@
+name: Deploy to AKS
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+  TERRAFORM_VERSION: '1.5.0'
+  
+jobs:
+  terraform-plan:
+    runs-on: ubuntu-latest
+    environment: development
+    outputs:
+      tfplanExitCode: ${{ steps.plan.outputs.exitcode }}
+      
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Setup Terraform
+      uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+    - name: Azure Login
+      uses: azure/login@v1
+      with:
+        creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+    - name: Terraform Init
+      run: terraform init
+      working-directory: infrastructure/terraform
+
+    - name: Terraform Format Check
+      run: terraform fmt -check
+      working-directory: infrastructure/terraform
+
+    - name: Terraform Validate
+      run: terraform validate
+      working-directory: infrastructure/terraform
+
+    - name: Terraform Plan
+      id: plan
+      run: |
+        terraform plan -detailed-exitcode -no-color -out=tfplan \
+          -var="environment=dev" \
+          -var="location=East US"
+      working-directory: infrastructure/terraform
+      continue-on-error: true
+
+    - name: Upload Terraform Plan
+      uses: actions/upload-artifact@v3
+      if: steps.plan.outputs.exitcode == 2
+      with:
+        name: tfplan
+        path: infrastructure/terraform/tfplan
+
+  terraform-apply:
+    runs-on: ubuntu-latest
+    environment: development
+    needs: terraform-plan
+    if: needs.terraform-plan.outputs.tfplanExitCode == '2' && github.ref == 'refs/heads/main'
+    
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Setup Terraform
+      uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+    - name: Azure Login
+      uses: azure/login@v1
+      with:
+        creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+    - name: Download Terraform Plan
+      uses: actions/download-artifact@v3
+      with:
+        name: tfplan
+        path: infrastructure/terraform/
+
+    - name: Terraform Init
+      run: terraform init
+      working-directory: infrastructure/terraform
+
+    - name: Terraform Apply
+      run: terraform apply -auto-approve tfplan
+      working-directory: infrastructure/terraform
+
+    - name: Get Terraform Outputs
+      id: terraform-outputs
+      run: |
+        echo "acr_name=$(terraform output -raw acr_name)" >> $GITHUB_OUTPUT
+        echo "acr_login_server=$(terraform output -raw acr_login_server)" >> $GITHUB_OUTPUT
+        echo "aks_cluster_name=$(terraform output -raw aks_cluster_name)" >> $GITHUB_OUTPUT
+        echo "resource_group_name=$(terraform output -raw resource_group_name)" >> $GITHUB_OUTPUT
+      working-directory: infrastructure/terraform
+
+    outputs:
+      acr_name: ${{ steps.terraform-outputs.outputs.acr_name }}
+      acr_login_server: ${{ steps.terraform-outputs.outputs.acr_login_server }}
+      aks_cluster_name: ${{ steps.terraform-outputs.outputs.aks_cluster_name }}
+      resource_group_name: ${{ steps.terraform-outputs.outputs.resource_group_name }}
+
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    needs: terraform-apply
+    if: github.ref == 'refs/heads/main'
+    environment: development
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Azure Login
+      uses: azure/login@v1
+      with:
+        creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v3
+      with:
+        dotnet-version: '8.0.x'
+
+    - name: Build .NET Application
+      run: |
+        dotnet restore
+        dotnet build --configuration Release --no-restore
+        dotnet test --no-restore --verbosity normal
+      working-directory: src/WebApi
+
+    - name: Login to Azure Container Registry
+      run: az acr login --name ${{ needs.terraform-apply.outputs.acr_name }}
+
+    - name: Build and Push Docker Image
+      run: |
+        IMAGE_TAG=latest
+        FULL_IMAGE_NAME=${{ needs.terraform-apply.outputs.acr_login_server }}/webapi:${IMAGE_TAG}
+        
+        docker build -t $FULL_IMAGE_NAME .
+        docker push $FULL_IMAGE_NAME
+        
+        echo "IMAGE_NAME=$FULL_IMAGE_NAME" >> $GITHUB_ENV
+      working-directory: src/WebApi
+
+    - name: Get AKS Credentials
+      run: |
+        az aks get-credentials \
+          --resource-group ${{ needs.terraform-apply.outputs.resource_group_name }} \
+          --name ${{ needs.terraform-apply.outputs.aks_cluster_name }} \
+          --overwrite-existing
+
+    - name: Update Kubernetes Manifests
+      run: |
+        sed -i "s|acrjohnsaksdev\.azurecr\.io/webapi:latest|${{ env.IMAGE_NAME }}|g" k8s/webapi-deployment.yaml
+
+    - name: Deploy to Kubernetes
+      run: |
+        kubectl apply -f k8s/namespace-rbac.yaml
+        kubectl apply -f k8s/webapi-deployment.yaml
+        kubectl apply -f k8s/webapi-ingress.yaml
+        
+        # Wait for deployment to be ready
+        kubectl wait --for=condition=available --timeout=300s deployment/webapi-deployment
+        
+        # Get service information
+        kubectl get services
+        kubectl get ingress
+
+    - name: Run Health Check
+      run: |
+        # Wait a bit for ingress to be ready
+        sleep 30
+        
+        # Get ingress IP
+        INGRESS_IP=$(kubectl get ingress webapi-ingress -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+        if [ ! -z "$INGRESS_IP" ]; then
+          echo "Testing health endpoint at http://$INGRESS_IP/health"
+          curl -f "http://$INGRESS_IP/health" || echo "Health check failed, but deployment continued"
+        else
+          echo "Ingress IP not yet available"
+        fi
